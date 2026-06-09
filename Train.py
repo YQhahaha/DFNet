@@ -1,16 +1,16 @@
 import os
 import logging
-import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.optim import AdamW
-from torch.optim.lr_scheduler import LambdaLR
+from torch.optim.lr_scheduler import CosineAnnealingLR
 from tqdm import tqdm
 
 # ================= 导入你编写的模块 =================
 from dataset import get_loader 
 from model.model_uamr_fpn import UAMR_SAM2_FPN_Net
+
 
 # ================= 1. 日志系统配置 =================
 def get_logger(log_file):
@@ -119,53 +119,40 @@ if __name__ == '__main__':
     train_loader = get_loader(TRAIN_ROOT, BATCH_SIZE, IMG_SIZE, is_train=True)
     val_loader = get_loader(VAL_ROOT, BATCH_SIZE, IMG_SIZE, is_train=False)
     
+    # 🌟 修改点 1：移除 requires_grad=False。因为在使用 LoRA 时，LoRA 层自带 requires_grad=True，其他层会被自动冻结。
     model = UAMR_SAM2_FPN_Net().to(device)
+    
     criterion = UAMR_FPN_Loss(uncertainty_weight=0.1, edge_weight=1.0).to(device)
     
-    # --- 分层学习率配置 ---
+    # 🌟 修改点 2：极其核心的“分层学习率 (Layer-wise LR)”
     backbone_params = []
     decoder_params = []
     
     for name, param in model.named_parameters():
         if not param.requires_grad:
             continue
+        # 带有 'backbone' 名字的参数 (即 LoRA 的权重)，放入低学习率组
         if 'backbone' in name:
             backbone_params.append(param)
+        # 新加的 FPN, UAMR 等模块，放入高学习率组
         else:
             decoder_params.append(param)
             
     optimizer = AdamW([
-        {'params': backbone_params, 'lr': 1e-4}, # LoRA 微调基础 LR
-        {'params': decoder_params, 'lr': 1e-3}   # 解码器基础 LR
+        {'params': backbone_params, 'lr': 1e-4}, # LoRA 微调：步子要稳
+        {'params': decoder_params, 'lr': 1e-3}   # 从头训练：步子要快
     ], weight_decay=1e-4)
 
-    # 🌟 修改点 1：引入 Warmup + Cosine Annealing 的混合调度器
-    WARMUP_EPOCHS = 5
-    def lr_lambda(epoch):
-        if epoch < WARMUP_EPOCHS:
-            # 预热阶段：学习率从 20% 线性爬升到 100%
-            return float(epoch + 1) / float(max(1, WARMUP_EPOCHS))
-        else:
-            # 余弦退火阶段：平滑地下降到 0
-            progress = float(epoch - WARMUP_EPOCHS) / float(max(1, EPOCHS - WARMUP_EPOCHS))
-            return max(0.0, 0.5 * (1.0 + math.cos(math.pi * progress)))
-
-    scheduler = LambdaLR(optimizer, lr_lambda)
+    scheduler = CosineAnnealingLR(optimizer, T_max=EPOCHS, eta_min=1e-6)
 
     # --- 开始训练循环 ---
     best_mae = float('inf')
-    best_model_path = os.path.join(SAVE_DIR, 'UAMR_SAM2_FPN_best(Final).pth')
+    best_model_path = os.path.join(SAVE_DIR, 'UAMR_SAM2_FPN_best(UDPG).pth')
     
     logger.info("🔥 Training Loop Started!")
     for epoch in range(1, EPOCHS + 1):
-        # 🌟 修改点 2：记录并打印当前实际学习率
-        current_decoder_lr = optimizer.param_groups[1]['lr']
-        logger.info(f"--- Epoch {epoch:03d}/{EPOCHS} | Current Decoder LR: {current_decoder_lr:.6f} ---")
-        
         avg_train_loss = train_epoch(model, train_loader, optimizer, criterion, epoch, device, logger)
         avg_val_mae = evaluate_mae(model, val_loader, device)
-        
-        # 每个 Epoch 结束后更新学习率
         scheduler.step()
         
         logger.info(f"[Epoch {epoch:03d}/{EPOCHS}] Train Loss: {avg_train_loss:.4f} | Val MAE: {avg_val_mae:.4f}")

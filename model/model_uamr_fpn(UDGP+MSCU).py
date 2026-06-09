@@ -6,15 +6,14 @@ import math
 # 导入你写好的 Baseline Backbone (请确保路径正确)
 from backbones import SAM2Backbone
 
-# ================= 0. UDPG 提示生成模块 =================
+# ================= 0. UDPG 提示生成模块 (V3 自适应阈值版) =================
 class UDPG_Module(nn.Module):
     """
-    不确定性驱动的模态提示生成器与交叉注意力解码器 (V2 极致安全版)
-    Uncertainty-Driven Prompt Generation (UDPG)
+    不确定性驱动的模态提示生成器与交叉注意力解码器
+    带有空间排斥 (Spatial NMS) 与 自适应绝对置信度截断
     """
-    def __init__(self, dim=64, num_points=16):
+    def __init__(self, dim=64):
         super().__init__()
-        self.num_points = num_points
         self.dim = dim
         
         # 提示点位置编码 MLP
@@ -24,24 +23,22 @@ class UDPG_Module(nn.Module):
             nn.Linear(dim // 2, dim)
         )
         
-        # 区分正向和负向提示的可学习状态向量
+        # 区分正向(Positive)和负向(Negative)提示的可学习状态向量
         self.pos_state = nn.Parameter(torch.randn(1, 1, dim))
         self.neg_state = nn.Parameter(torch.randn(1, 1, dim))
         
-        # 跨模态提示交叉注意力
+        # 跨模态提示交叉注意力 (Cross-Attention)
         self.cross_attn = nn.MultiheadAttention(embed_dim=dim, num_heads=4, batch_first=True)
         self.norm = nn.LayerNorm(dim)
         
-        # 🌟 核心升级 1：UDP 专属的零初始化门控 (贯彻 Do No Harm 原则)
+        # 🌟 UDPG 专属零初始化门控
         self.gamma_udpg = nn.Parameter(torch.zeros(1))
 
     def extract_points(self, score_map, max_k=8, threshold=0.7):
-        """ 
-        终极版：空间 NMS 排斥 + 自适应阈值动态提示 (Dynamic Thresholding)
-        """
+        """ 空间 NMS 排斥 + 自适应阈值动态提示 """
         B, C, H, W = score_map.shape
         
-        # 1. 空间排斥 (Spatial NMS) - 防止选出的点扎堆
+        # 1. 空间排斥 (Spatial NMS) - 7x7 池化防止扎堆
         kernel_size = 7
         pad = kernel_size // 2
         local_max = F.max_pool2d(score_map, kernel_size=kernel_size, stride=1, padding=pad)
@@ -50,14 +47,12 @@ class UDPG_Module(nn.Module):
         
         # 2. 全局排序提取前 max_k 名
         flat_map = score_map_nms.view(B, -1)
-        # 注意这里用 sort 而不是 topk，方便后续一刀切
         values, indices = torch.sort(flat_map, dim=1, descending=True)
         
         values = values[:, :max_k]
         indices = indices[:, :max_k]
         
-        # 🌟 核心创新：自适应绝对置信度截断 (Adaptive Thresholding)！
-        # 只有百分百确定 (大于 threshold) 的点才配拥有得分，否则直接归零 (静默)！
+        # 3. 自适应绝对置信度截断！得分低于阈值的锚点将被静默为 0
         valid_mask = (values >= threshold).float()
         values = values * valid_mask 
         
@@ -79,30 +74,22 @@ class UDPG_Module(nn.Module):
         pos_score_map = prob_mask * (1.0 - u_d)
         neg_score_map = (1.0 - prob_mask) * u_f
         
-        # 在 forward 函数中：
-        # 正向点：必须有极高的确信度 (比如 0.7) 才能当正向提示
+        # 提取点 (正向要求 >0.7 的确信度，负向要求 >0.6)
         pos_coords, pos_scores = self.extract_points(pos_score_map, max_k=8, threshold=0.7)
-        # 负向点：背景干扰必须被明确识别 (比如 0.7) 才能当负向提示
-        neg_coords, neg_scores = self.extract_points(neg_score_map, max_k=8, threshold=0.7)
+        neg_coords, neg_scores = self.extract_points(neg_score_map, max_k=8, threshold=0.6)
         
-        # 2. 提示点位置编码 (依靠 pos_scores 传导健康的梯度)
+        # 2. 提示点位置编码
         pos_embed = (self.point_encoder(pos_coords) + self.pos_state) * pos_scores
         neg_embed = (self.point_encoder(neg_coords) + self.neg_state) * neg_scores
         prompts = torch.cat([pos_embed, neg_embed], dim=1)
         
         # 3. 提示交叉注意力解码
         feat_flat = features.flatten(2).transpose(1, 2) 
-        
-        # 图像特征去 Query 提示点
         attn_out, _ = self.cross_attn(query=feat_flat, key=prompts, value=prompts)
         
-        # 🌟 核心升级 3：移除极其暴力的 MLP，仅用 LayerNorm 稳定特征
+        # 恢复空间维度并进行零初始化残差注入
         attn_out = self.norm(attn_out)
         attn_out = attn_out.transpose(1, 2).view(B, C, H, W)
-        
-        # 🌟 核心升级 4：零初始化残差安全注入！
-        # 在第一个 Epoch 时，gamma_udpg 为 0，输出直接等于原本完美的 features。
-        # 随后，UDPG 会极其谨慎地将 Prompt 指导信息慢慢加进来，只会涨点，不会掉点！
         refined_features = features + self.gamma_udpg * attn_out
         
         return refined_features
@@ -119,7 +106,6 @@ class ConvBlock(nn.Module):
     def forward(self, x):
         return self.conv(x)
 
-# ================= 2. UAMR 核心插件模块 =================
 class HighFreqExtractor(nn.Module):
     def __init__(self, radius_ratio=0.15):
         super().__init__()
@@ -148,7 +134,9 @@ class HighFreqExtractor(nn.Module):
         ifft_x_shifted = torch.fft.ifftshift(fft_x_filtered)
         return torch.fft.ifft2(ifft_x_shifted, norm="ortho").real
 
-class UncertaintyHead(nn.Module):
+# ================= 2. UAMR 核心插件模块 (带 MSCU) =================
+class ContextualUncertaintyHead(nn.Module):
+    """ 多尺度上下文不确定性评估头 (MSCU Head) """
     def __init__(self, in_channels, out_channels):
         super().__init__()
         self.feat_conv = nn.Sequential(
@@ -156,12 +144,34 @@ class UncertaintyHead(nn.Module):
             nn.BatchNorm2d(out_channels),
             nn.ReLU(inplace=True)
         )
-        self.uncertainty_conv = nn.Sequential(
-            nn.Conv2d(in_channels, 1, 3, padding=1),
-            nn.Sigmoid()
+        
+        mid_c = in_channels // 2
+        # 并行空洞卷积，聚合多尺度上下文
+        self.u_conv_local = nn.Conv2d(in_channels, mid_c, 3, padding=1, dilation=1)
+        self.u_conv_mid = nn.Conv2d(in_channels, mid_c, 3, padding=3, dilation=3)
+        self.u_conv_global = nn.Conv2d(in_channels, mid_c, 3, padding=5, dilation=5)
+        
+        self.u_fusion = nn.Sequential(
+            nn.Conv2d(mid_c * 3, mid_c, 3, padding=1),
+            nn.BatchNorm2d(mid_c),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(mid_c, 1, 1)
         )
+        # 🌟 温度缩放系数：让 Sigmoid 两极分化，更好适配 UDPG 阈值
+        self.temperature = nn.Parameter(torch.ones(1) * 1.5)
+
     def forward(self, x):
-        return self.feat_conv(x), self.uncertainty_conv(x)
+        feat = self.feat_conv(x)
+        
+        u_local = F.relu(self.u_conv_local(x))
+        u_mid = F.relu(self.u_conv_mid(x))
+        u_global = F.relu(self.u_conv_global(x))
+        
+        u_cat = torch.cat([u_local, u_mid, u_global], dim=1)
+        logits = self.u_fusion(u_cat)
+        
+        uncert = torch.sigmoid(logits / self.temperature)
+        return feat, uncert
 
 class MutualRectification(nn.Module):
     def __init__(self, channels):
@@ -196,8 +206,7 @@ class UncertaintyAwareFusion(nn.Module):
         fused_feat = weight_d * feat_d + weight_f * feat_f
         return self.fusion_conv(fused_feat)
 
-
-# ================= 3. 终极网络: UAMR + UDPG =================
+# ================= 3. 终极网络: UAMR + MSCU + UDPG =================
 class UAMR_SAM2_FPN_Net(nn.Module):
     def __init__(self, requires_grad=False):
         super().__init__()
@@ -217,17 +226,22 @@ class UAMR_SAM2_FPN_Net(nn.Module):
         self.smoothers = nn.ModuleList([ConvBlock(self.decoder_dim, self.decoder_dim) for _ in range(3)])
         
         self.freq_extractor = HighFreqExtractor(radius_ratio=0.15)
-        self.depth_u_head = UncertaintyHead(self.decoder_dim, self.decoder_dim)
-        self.freq_u_head = UncertaintyHead(self.decoder_dim, self.decoder_dim)
+        
+        # 🌟 接入多尺度不确定性评估头 MSCU
+        self.depth_u_head = ContextualUncertaintyHead(self.decoder_dim, self.decoder_dim)
+        self.freq_u_head = ContextualUncertaintyHead(self.decoder_dim, self.decoder_dim)
+        
         self.mutual_rectify = MutualRectification(self.decoder_dim)
         self.fusion = UncertaintyAwareFusion(self.decoder_dim)
         
         self.uamr_refiner = ConvBlock(self.decoder_dim, self.decoder_dim)
+        
+        # UAMR 融合门控
         self.gamma = nn.Parameter(torch.zeros(1))
 
-        # --- 新增的 UDPG 相关预测头 ---
+        # UDPG 提示纠偏分支
         self.coarse_head = nn.Conv2d(self.decoder_dim, 1, 1)
-        self.udpg = UDPG_Module(dim=self.decoder_dim, num_points=16)
+        self.udpg = UDPG_Module(dim=self.decoder_dim)
         
         self.heads = nn.ModuleList([nn.Conv2d(self.decoder_dim, 1, 1) for _ in range(4)])
         self.edge_head = nn.Conv2d(self.decoder_dim, 1, 1)
@@ -255,10 +269,8 @@ class UAMR_SAM2_FPN_Net(nn.Module):
         pred_L2 = self.heads[1](p2_fused)
         pred_edge = self.edge_head(p1_fused)
         
-        # --- 阶段 B: UAMR ---
+        # --- 阶段 B: UAMR (MSCU 加持) ---
         feat_depth = self.depth_encoder(depth)
-        
-        # 在 FPN 融合前提取频域
         raw_feat_freq = self.freq_extractor(p1)
         
         feat_d, u_d = self.depth_u_head(feat_depth)
@@ -270,20 +282,15 @@ class UAMR_SAM2_FPN_Net(nn.Module):
         refined_uamr = self.uamr_refiner(fused_df)
         final_feat = p1_fused + self.gamma * refined_uamr
 
-        # ================= 阶段 D: UDPG 提示纠偏 (核心修改区域) =================
-        # 1. 生成粗糙掩膜
+        # --- 阶段 D: UDPG 自动提示重构 ---
         pred_coarse = self.coarse_head(final_feat)
-        
-        # 2. 将最终特征、粗糙掩膜和不确定性送入 UDPG，提取 Prompt 进行交叉注意力
         prompt_refined_feat = self.udpg(final_feat, pred_coarse.detach(), u_d, u_f)
         
-        # 3. 最终头使用 UDPG 提纯后的特征进行输出
         pred_final = self.final_head(prompt_refined_feat)
-        # =====================================================================
 
         output_dict = {
             "final": F.interpolate(pred_final, size=target_size, mode='bilinear', align_corners=False),
-            "coarse": F.interpolate(pred_coarse, size=target_size, mode='bilinear', align_corners=False), # 将粗糙特征也输出
+            "coarse": F.interpolate(pred_coarse, size=target_size, mode='bilinear', align_corners=False),
             "edge": F.interpolate(pred_edge, size=target_size, mode='bilinear', align_corners=False),
             "s2": F.interpolate(pred_L2, size=target_size, mode='bilinear', align_corners=False),
             "s3": F.interpolate(pred_L3, size=target_size, mode='bilinear', align_corners=False),
